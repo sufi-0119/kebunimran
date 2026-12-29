@@ -1,11 +1,22 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="id" data-phase="checking">
 <head>
   <meta charset="UTF-8">
+  <style>
+    [hidden],.hidden,[id^="modal-"].hidden,html:not([data-phase="login"]) #login-modal,
+    html[data-phase="login"] #app-layout,html:not([data-phase="ready"]) .tab-content,
+    html:not([data-phase="ready"]) [id^="modal-"] { display:none!important }
+    #waiting,#retry-view { display:none }
+    [data-phase="checking"] #waiting,[data-phase="retry"] #retry-view {display:block}
+    html[data-phase="retry"] #app-layout {display:none}
+    html[data-phase="checking"] #app-layout:not([data-shell]) {visibility:hidden}
+    body {margin:0;background:#f6f7ef}
+  </style>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&amp;display=swap" media="print" onload="this.media='all'">
   <title>Kebun Imran</title>
   <script defer src="/kebun-install.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#14532d">
+  <meta name="theme-color" content="#104f40">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Kebun Imran">
@@ -22,12 +33,53 @@
         get: function () { try { return localStorage.getItem(TK); } catch (e) { return null; } },
         set: function (v) { try { v ? localStorage.setItem(TK, v) : localStorage.removeItem(TK); } catch (e) {} }
       };
+      // Resolve the view before the first paint. The shell contains no account data.
+      const root = document.documentElement;
+      const viewKey = 'ki.lastMenu';
+      const lastView = () => { try { return sessionStorage.getItem(viewKey); } catch { return null; } };
+      const remember = tab => {
+        try { if (tab) sessionStorage.setItem(viewKey, tab); else sessionStorage.removeItem(viewKey); } catch {}
+      };
+      const state = value => { root.dataset.phase = value; };
+      state(store.get() ? 'checking' : 'login');
+
       function showLogin() {
-        var l = document.getElementById('login-modal'), a = document.getElementById('app-layout');
-        if (l) l.classList.remove('hidden');
-        if (a) a.classList.add('hidden');
+        remember(null);
+        state('login');
+        document.querySelectorAll('[id^="modal-"]').forEach(m => m.classList.add('hidden'));
+        document.body.style.overflow = '';
+        document.getElementById('login-pin').value = '';
+        document.getElementById('app-layout').inert = true;
+        if (typeof GLOBAL_DATA !== 'undefined' && GLOBAL_DATA) {
+          // Discard rendered data, forms and pending callbacks on session expiry.
+          location.reload();
+        }
       }
-      function runner() {
+      function restore() {
+        if (!store.get()) { showLogin(); return; }
+        state('checking');
+        switchTab(lastView() || 'home');
+        google.script.run
+          .withSuccessHandler(() => loadAppData())
+          .withFailureHandler(() => { if (store.get()) state('retry'); })
+          .ping();
+      }
+      window.kebunSession = {
+        remember, restore, state,
+        signOut() { store.set(null); remember(null); location.reload(); }
+      };
+      window.addEventListener('storage', event => {
+        if (event.key === TK || event.key === null) {
+          remember(null);
+          state('checking');
+          location.reload();
+        }
+      });
+      window.addEventListener('DOMContentLoaded', () => {
+        if (store.get()) restore();
+        else showLogin();
+      });
+function runner() {
         var ok = function () {}, fail = function () {};
         var r = new Proxy({}, {
           get: function (_, k) {
@@ -35,11 +87,18 @@
             if (k === 'withFailureHandler') return function (f) { fail = f; return r; };
             return function () {
               var args = Array.prototype.slice.call(arguments);
-              fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn: k, args: args, token: store.get() }) })
+              var sentToken = store.get();
+              var readOnly = k === 'ping' || k === 'getDashboardData';
+              var timeout = readOnly && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(30000) : undefined;
+              fetch(API, { signal: timeout, method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn: k, args: args, token: sentToken }) })
                 .then(function (x) { return x.json(); })
                 .then(function (d) {
-                  if (!d.ok) { if (d.auth) { store.set(null); showLogin(); } throw new Error(d.error || 'Terjadi kesalahan.'); }
-                  if (k === 'loginOwner' && d.result && d.result.success) store.set(d.result.token);
+                  if (sentToken !== store.get()) return;
+                  if (!d.ok) { if (d.auth && sentToken) { store.set(null); showLogin(); return; } throw new Error(d.error || 'Terjadi kesalahan.'); }
+                  if (k === 'loginOwner' && d.result && d.result.success) {
+                    store.set(d.result.token);
+                    if (!store.get()) throw new Error('Sesi tidak tersimpan. Izinkan penyimpanan situs dan coba lagi.');
+                  }
                   ok(d.result);
                 })
                 .catch(function (e) { fail({ message: /Failed to fetch|NetworkError|Load failed/.test(e.message) ? 'Tidak ada koneksi internet. Coba lagi.' : e.message }); });
@@ -50,27 +109,16 @@
       }
       window.google = { script: { get run() { return runner(); } } };
 
-      window.addEventListener('DOMContentLoaded', function () {
-        window.handleLogout = function () { store.set(null); location.reload(); };
-        if (!store.get()) return;   // belum pernah masuk: tampilkan layar PIN
-        google.script.run
-          .withSuccessHandler(function () {
-            document.getElementById('login-modal').classList.add('hidden');
-            document.getElementById('app-layout').classList.remove('hidden');
-            loadAppData();
-          })
-          .withFailureHandler(function () {})
-          .ping();
-      });
-      if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+      
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
         window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });
       }
     })();
   </script>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://unpkg.com/lucide@latest"></script>
+  
   <script>
-    tailwind.config = {
+    if (window.tailwind) tailwind.config = {
       theme: {
         extend: {
           colors: {
@@ -188,70 +236,264 @@
     .emptybox { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; border-radius: .85rem; padding: 1rem; text-align: center; }
     .emptybox button { display: block; width: 100%; margin-top: .75rem; min-height: 2.75rem; border-radius: .8rem; background: #14532d; color: #fff; font-weight: 700; }
   </style>
+<style>
+/* Kebun Imran · interface */
+:root { --paper:#f6f8f1; --ink:#133e33; --muted:#587168; --line:#dce7de; --pine:#104f40; --lime:#d5f67a; --paint:none; --shadow:0 4px 0 #163b2b08,0 8px 20px #254f3610; }
+body#kebun { background:var(--paper);color:var(--ink);font-family:"Plus Jakarta Sans",system-ui,sans-serif;font-size:15px;line-height:1.5 }
+*,*::before,*::after {box-sizing:border-box}
+#kebun button,#kebun summary {cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+#kebun button:disabled {opacity:.66;cursor:wait}
+.ki {width:23px;height:23px;display:inline-block;vertical-align:middle;flex-shrink:0}
+button .ki {pointer-events:none}
+.brand-mark,.round {width:44px;height:44px;display:inline-grid;place-items:center;flex-shrink:0;border-radius:16px}
+.brand-mark {background:var(--pine);color:#fff;--paint:var(--lime);transform:rotate(-6deg)}
+.brand-mark .ki {width:27px;height:27px}
+.wordmark {display:flex;align-items:center;gap:10px;font-size:20px;font-weight:800;letter-spacing:-.8px}
+#login-modal {display:grid;place-items:center;min-height:100vh;min-height:100svh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);background:linear-gradient(160deg,#dcf5e1,#f5f4cf)}
+.welcome {margin:auto;width:min(100%,440px);overflow:hidden;background:#fffefa;box-shadow:0 20px 70px #0d452a20;border-radius:34px}
+.cover {background:linear-gradient(#c4f1ed,#f7f5c7);padding-top:26px}
+.cover .wordmark {justify-content:center}
+.orchard {width:100%;height:auto;display:block;margin-top:-8px}
+.login-card {background:#fffefa;position:relative;margin-top:-12px;border-radius:24px 24px 0 0;padding:26px clamp(20px,6vw,32px) 36px}
+.login-card h1,#retry-view h2 {font-size:28px;line-height:1.2;font-weight:800;letter-spacing:-1.25px}
+.login-card p,#retry-view p {color:var(--muted);font-size:14px;line-height:1.55;margin:7px 0 24px}
+.login-card label{display:block;font-weight:750;font-size:14px;margin-bottom:8px}
+.pin-box,.search-box {display:flex;align-items:center;gap:10px;padding:3px 6px 3px 15px;border-radius:17px;background:#f3f6ef;border:1.5px solid #dce6d8;color:#5e776b}
+.pin-box:focus-within,.search-box:focus-within {border-color:#17805f;box-shadow:0 0 0 4px #91dfbb44}
+.pin-box .ki,.search-box .ki {width:20px;height:20px}
+#kebun .pin-box input,#kebun .search-box input {flex:1;min-width:0;background:none;border:0;outline:0;color:var(--ink);padding:0;width:100%;font-weight:550}
+#kebun input::placeholder {font-size:14px;letter-spacing:0;color:#728276;font-weight:450}
+.pin-box button,#mask-cash,.dismiss-sheet {height:44px;width:44px;display:grid;place-items:center;flex-shrink:0}
+[aria-pressed=false] .hidden-eye,[aria-pressed=true] .visible-eye,.masked #kpi-cash,#balance:not(.masked) .dots {display:none}
+#login-error {margin-top:12px;color:#9e392c;font-size:14px}
+#btn-login,#kebun #kebun-install {margin-top:20px;min-height:54px;display:flex;align-items:center;justify-content:center;gap:12px;border-radius:17px;width:100%;font-weight:800;font-size:16px;background:var(--pine);color:white;box-shadow:0 4px 0 #082f25}
+#kebun #kebun-install {font-family:inherit!important;font-weight:750!important;border-radius:16px!important;background:#eaf5df!important;color:var(--pine)!important;min-height:48px!important;box-shadow:none;border:0!important;margin-top:16px!important}
+#retry-view {margin:auto;padding:32px;text-align:center}
+#retry-view .brand-mark {margin-bottom:18px}
+#retry-view button {margin:4px}
+@media(max-width:480px) {
+  #login-modal {background:#fffefa;align-items:start}
+  .welcome {margin:0 auto;box-shadow:none;border-radius:0}
+  .cover {padding-top:clamp(20px,6svh,64px)}
+  .orchard {margin-top:clamp(-12px,calc(12svh - 85px),38px)}
+  .login-card {padding-top:clamp(22px,4svh,42px)}
+}
+@media(max-height:590px) {
+  .cover {padding-top:12px}
+  .orchard {max-height:125px;margin-top:0}
+  .login-card {margin-top:0;padding-block:16px}
+  .login-card p {margin:4px 0 12px}
+}
+#app-layout main {overflow:visible;min-width:0;padding-bottom:calc(108px + env(safe-area-inset-bottom))}
+.topbar,.page {width:100%;max-width:780px;margin-inline:auto;padding:0 clamp(15px,4.5vw,28px)}
+.topbar {display:flex;align-items:center;gap:9px;position:sticky;top:0;z-index:25;background:#f6f8f1f5;backdrop-filter:blur(12px);padding-top:calc(16px + env(safe-area-inset-top));padding-bottom:16px}
+.page-heading {flex:1;min-width:0;margin-left:3px}
+#page-title {font-size:clamp(18px,5.7vw,24px);font-weight:800;line-height:1.2;letter-spacing:-.85px;overflow-wrap:anywhere}
+[data-shell=harvest] #page-title,[data-shell=ops] #page-title{font-size:18px}
+#today-label {font-size:12px;font-weight:600;color:var(--muted);margin-top:3px}
+.round {background:white;border:1px solid var(--line);box-shadow:0 3px 0 #26573b0b;--paint:#daefb0}
+.round .ki {width:21px;height:21px}
+#waiting p {margin:1rem 0;text-align:center;font-weight:650;color:var(--muted)}
+.shimmer {height:148px;border-radius:24px;background:linear-gradient(110deg,#deebde 18%,#f1f6ed 42%,#deebde 66%);background-size:260% 100%}
+.shimmer:last-child {height:220px}
+#refresh-error {color:#a1451f;padding-bottom:14px}
+#refresh-error button {text-decoration:underline;font-weight:700}
+#balance {position:relative;isolation:isolate;overflow:hidden;border-radius:26px;padding:14px 19px 20px;color:white;background:radial-gradient(ellipse at 98% 135%,#4aa667 0 30%,transparent 30.5%),radial-gradient(ellipse at 74% 139%,#24765b 0 40%,transparent 40.4%),linear-gradient(120deg,#103e34,#12634c);box-shadow:0 5px 0 #0d412f12}
+#balance:before {content:"";position:absolute;right:-35px;top:-68px;width:156px;height:156px;border-radius:50%;border:1px solid #c1f7bd30;box-shadow:0 0 0 15px #c1f7bd0c,0 0 0 33px #c1f7bd09;z-index:-1}
+.small-buddy {width:clamp(94px,29vw,141px);height:auto;position:absolute;right:6px;bottom:13%;z-index:-1;transform:rotate(9deg)}
+.balance-top,.money-link {display:flex;align-items:center;gap:3px}
+.balance-top {font-size:14px;color:#ddf3e6;font-weight:600}
+#mask-cash .ki {width:19px;height:19px}
+#kpi-cash,.dots {display:block;width:72%;font-size:clamp(24px,6.95vw,36px);line-height:1.17;overflow-wrap:anywhere;letter-spacing:-1.15px;font-weight:800;font-variant-numeric:tabular-nums}
+.money-link {margin-top:12px;min-height:44px;font-size:13px;gap:9px;font-weight:750;color:var(--lime)}
+.money-link .ki {width:17px}
+.stats {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px;margin-top:13px}
+.stats button {text-align:left;min-width:0;padding:14px;border-radius:19px;background:#e4f2d6;border:1px solid #d7e9c6}
+.stats button:nth-child(2) {background:#fff0d6;border-color:#f8e4bf;color:#74401b}
+.stats span {display:flex;gap:6px;align-items:center;font-size:12px;font-weight:650;line-height:1.2}
+.stats .ki {width:18px;height:18px;--paint:#fff9d7}
+.stats strong {display:block;font-size:clamp(16px,4.6vw,22px);line-height:1.3;margin-top:8px;letter-spacing:-.6px;font-weight:800;overflow-wrap:anywhere}
+.section-title,.card-list h4 {font-size:18px;letter-spacing:-.55px;line-height:1.3;font-weight:800;color:var(--ink)}
+.section-title {margin:23px 0 12px}
+.quick-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.quick {padding:12px 4px 13px;display:flex;align-items:center;justify-content:flex-start;flex-direction:column;gap:8px;font-size:clamp(12px,3.35vw,14px);font-weight:750;line-height:1.3;letter-spacing:-.2px;background:white;border:1px solid #e1e8dd;border-radius:20px;box-shadow:0 3px 0 #2549290b}
+.quick span {width:51px;height:49px;border-radius:17px 21px 16px 20px;background:#d8f5e3;display:grid;place-items:center;transform:rotate(-5deg)}
+.quick:nth-child(even) span {transform:rotate(5deg)}
+.sticker {width:39px;height:39px;overflow:visible}
+.gaji span {background:#efe6ff}.beli span {background:#ffedca}.panen span {background:#e7f6c4}.jual span {background:#ddf1ff}.keluar span {background:#ffe7e1}
+#home-alerts:empty,#home-buy:empty,#unpaid-box:empty {display:none}
+#home-alerts>div,#home-buy>div {margin:10px 0;border-radius:18px;font-size:14px}
+#home-alerts>div:not(:has(button)),#home-buy>div:not(:has(button)) {background:#eaf4e3;color:#286044;font-size:13px;font-weight:650;padding:14px}
+#home-alerts>div:not(:has(button)):before,#home-buy>div:not(:has(button)):before {content:"✓";margin-right:9px}
+#home-alerts h4,#home-buy h4 {font-size:16px}
+.alertrow {font-size:14px;text-align:left}
+#kebun .card-list,#kebun .more,#kebun .linkrow {border:1px solid var(--line);border-radius:21px;background:#fff;box-shadow:0 3px 0 #20462c06}
+#kebun .card-list {padding:18px 16px 8px}
+#kebun .card-list h4 {margin-bottom:12px}
+#kebun .btn-main,#kebun .btn-alt,#kebun .btn-red {min-height:52px;border-radius:17px;font-weight:750;font-size:15px;line-height:1.3;padding:12px 10px}
+#kebun .btn-main {background:var(--pine);box-shadow:0 3px 0 #092f25}
+#kebun .btn-alt {border:1.5px solid #cbded2;color:var(--pine);background:#fff}
+#kebun .btn-red {background:#a23b2e}
+#kebun .more summary {font-size:14px;color:var(--pine)}
+#kebun .more summary:after {content:"+";font-size:22px}
+#kebun .more[open] summary:after {content:"−"}
+#kebun .search-box {padding:1px 10px 1px 12px;margin-bottom:10px;border-radius:14px}
+#kebun .list-filter::placeholder {font-size:13px}
+.lrow {gap:9px;padding:15px 0;overflow-wrap:anywhere}
+.lrow .shrink-0 {max-width:55%}
+.lrow p.text-base,.lrow p.text-lg {font-size:15px;font-weight:750}
+.lrow p.text-sm,.linkrow .text-sm {font-size:13px;color:#61726b}
+#kebun .lrow button {min-height:44px;padding:7px 10px;font-weight:700}
+#kebun .backlink {font-size:14px;display:inline-flex;align-items:center;gap:6px}
+#kebun .linkrow {gap:12px;text-align:left}
+#kebun .linkrow>.ki:first-child {width:46px;height:46px;padding:10px;background:#e5f6c2;--paint:#ffdb68;border-radius:16px;color:var(--ink)}
+#kebun .linkrow:nth-child(2)>.ki:first-child {background:#e8e3ff;--paint:#c5aaff}
+#kebun .linkrow:last-child>.ki {background:#ffebe4;color:#ab4030}
+#accounts-cards-container {display:block}
+#accounts-cards-container>div {background:var(--pine);padding:22px;border-radius:24px}
+#accounts-cards-container p {color:white}
+#accounts-cards-container .text-red-600 {color:#ffbe9f}
+#accounts-cards-container .text-3xl {font-size:clamp(21px,6.5vw,32px);letter-spacing:-.7px}
+#kebun #mnav {bottom:0;z-index:40;background:#fffefaf7;border-radius:24px 24px 0 0;box-shadow:0 -8px 24px #1234290e;padding:9px 5px calc(8px + env(safe-area-inset-bottom));border:1px solid #dbe5d9}
+#mnav .tab {display:flex;justify-content:center;min-width:0;gap:4px;font-size:11px;color:#587267;font-weight:650;line-height:1.25}
+#mnav .tab .ti {width:48px;height:32px;border-radius:16px;margin:0;transform:none;box-shadow:none}
+#mnav .tab .ti svg {height:22px;width:22px}
+#mnav .tab.on {font-weight:800;color:var(--pine)}
+#mnav .tab.on .ti {background:var(--lime);color:#103e34;--paint:#fffde6}
+#kebun .sheet {position:relative;border-radius:26px 26px 0 0;max-height:92dvh;background:#fffefa}
+.sheet h3 {padding-right:42px;font-size:19px;letter-spacing:-.6px;font-weight:800;color:var(--ink)}
+.sheet .dismiss-sheet {position:absolute;right:14px;top:37px;margin:0!important;font-size:25px;background:#eef4e9;color:var(--pine);border-radius:50%;line-height:1}
+#kebun .sheet label {font-size:14px;line-height:1.45;font-weight:650;color:#38594e}
+#kebun .sheet :is(input:not([type=checkbox]),select,textarea) {background:white;border-radius:13px;border-color:#d4e3d8;padding:10px;min-height:48px}
+#kebun .mact button {min-height:48px;white-space:normal}
+#kebun .mact {z-index:2}
+#kebun .sheet :focus-visible,#kebun button:focus-visible {outline:3px solid #5b9c71;outline-offset:3px}
+@media(max-width:360px){.topbar{gap:6px}.topbar .brand-mark{display:none}.stats button{padding:12px 9px}.stats span{font-size:11px}.quick-grid{gap:7px}.small-buddy{width:26%;right:3px}.sheet .ln label.lnf{white-space:normal}}
+@media(min-width:768px){
+  #kebun #app-layout>aside.hidden {display:flex!important;background:var(--pine)}
+  #kebun .nav-item {border-radius:15px}
+  #kebun .nav-item.bg-forest-900 {background:var(--lime);color:var(--ink);--paint:#fffee8}
+  .topbar .brand-mark {display:none}
+  #app-layout main {padding-bottom:44px}
+  #kebun .sheet {border-radius:25px}
+  .sheet .dismiss-sheet {top:14px}
+  .small-buddy {bottom:8%}
+  .quick {padding:17px 10px}
+  #balance {padding:18px 26px}
+}
+@keyframes floatLeaf{50%{transform:translateY(-4px) rotate(1.5deg)}}
+@keyframes loadingBar{to{background-position:-160% 0}}
+@keyframes enterPage{from{opacity:.45;transform:translateY(7px)}}
+@keyframes spinIcon{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:no-preference) {
+  .buddy {transform-origin:50% 60%;animation:floatLeaf 3.9s ease-in-out infinite}
+  .tab-content.active {animation:enterPage .21s ease-out}
+  .shimmer {animation:loadingBar 1.7s linear infinite}
+  #refresh-view[aria-busy=true] svg {animation:spinIcon 1s linear infinite}
+  #kebun button,.quick .sticker {transition:transform .16s ease,background-color .2s ease}
+  #kebun button:active {transform:scale(.957)}
+  .quick:is(:hover,:focus-visible) .sticker {transform:rotate(-7deg) scale(1.13)}
+}
+@media(prefers-reduced-motion:reduce){#kebun * {animation:none!important;transition:none!important}}
+</style>
 </head>
-<body class="bg-gray-50 text-gray-800 min-h-screen flex flex-col">
+<body id="kebun" class="bg-gray-50 text-gray-800 min-h-screen flex flex-col">
 
-  <!-- ==================== LOGIN MODAL OVERLAY ==================== -->
-  <div id="login-modal" class="fixed inset-0 bg-forest-950/80 z-50 flex items-center justify-center p-4">
-    <div class="bg-white rounded-2xl shadow-2xl max-w-md w-full p-8 border border-forest-800/20 text-center">
-      <div class="inline-flex p-3 bg-forest-50 rounded-2xl mb-4 text-forest-800">
-        <i data-lucide="trees" class="w-12 h-12"></i>
+  
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<g id="tree"><path fill="#277554" d="M-17 0q-18-25 2-35c-7-35 29-40 31-7Q40-20 17-2Z"/><path stroke="#174a39" stroke-width="4" stroke-linecap="round" d="M1-28V5M0-13l-10-9M1-16l8-8"/><circle fill="#d1e765" cx="-10" cy="-36" r="4"/><circle fill="#ffce5a" cx="11" cy="-31" r="5"/></g>
+<g id="spark"><path d="M0-9Q1-1 8 0 1 1 0 9-1 1-8 0-1-1 0-9" fill="#fffdf3"/></g>
+<g id="buddy" stroke="#133f33" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round">
+<path d="M-16 31q-14 18-3 21h10m25-21q14 18 3 21H9" fill="#ffd354"/>
+<path d="M-40 5q-17 7-20-5-5-17-11-7-6-1-5 4-6 4 2 14 12 16 35 11m78-13q13 0 15-16l-2-6q0-6 6-3 6-15 11-5 7-2 6 6 6 7-3 12-3 27-32 28" fill="#9dda56"/>
+<path fill="#ce9847" d="M-4-42q5-12 0-21l10-4q6 12-2 27Z"/>
+<path fill="#51bc6b" d="M3-53Q17-78 39-66 31-45 3-53Z"/><path d="m5-54 17-7" stroke-width="2.8"/>
+<path fill="#b5df4f" d="M-6-47 1-53l10 9 11-4 3 10 12-1-1 12 11 3-4 10 11 7-7 9 7 11-10 4 2 11-11 1-3 11-10-3-8 9-9-6-11 7-8-9-12 4-5-11-12-1 2-12-10-5 6-10-6-9 11-7-3-10 11-2v-12l11 2 6-11Z"/>
+<path fill="#ffffbc" stroke="none" d="M-37 2c0-42 71-47 74 0s-74 43-74 0"/>
+<path fill="#ffcd46" stroke="none" d="M-30 5c0-39 59-39 60 0S-30 41-30 5"/>
+<path stroke="#fdf4a8" d="M-20-11q2-5 10-7"/>
+<ellipse fill="#ff9270" stroke="none" cx="-21" cy="11" rx="6" ry="3.5"/><ellipse fill="#ff9270" stroke="none" cx="21" cy="11" rx="6" ry="3.5"/>
+<path d="M-14 0v5m24-2q4-6 9 0" stroke-width="5"/><path d="M-6 9Q0 19 6 9"/>
+</g>
+</defs></svg>
+  <div id="login-modal">
+    <div class="welcome">
+      <div class="cover">
+        <div class="wordmark"><span class="brand-mark"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21q7-4 14 0M12 19v-7"/><path fill="var(--paint)" d="M12 13q-9 1-10-9 9-1 10 9Zm.1-3q0-8 10-8-1 10-10 8Z"/></svg></span>Kebun Imran</div>
+        <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="orchard" viewBox="0 0 400 220" fill="none">
+
+<circle cx="286" cy="84" r="62" fill="#ffe995" opacity=".55"/><circle cx="286" cy="84" r="48" fill="#ffda66"/>
+<path fill="#fffdf4" d="M-5 85q12-16 27-10 21-36 47-3 16-6 27 13ZM298 58q10-9 18-8 18-26 35-4 16-1 22 12ZM93 44q6-8 14-7 10-16 25-1 9 0 13 8Z"/>
+<path d="M0 115Q61 58 175 124 303 69 400 83V220H0" fill="#a5d98f"/>
+<path d="M0 102Q139 177 299 115T400 99V220H0" fill="#76c785"/>
+<g transform="translate(66 139)"><use href="#tree" transform="translate(-43 -7) scale(.82)"/><use href="#tree" transform="scale(.64)"/><use href="#tree" transform="translate(37 7) scale(.45)"/><use href="#tree" transform="translate(291 -10) scale(.91)"/><use href="#tree" transform="translate(258 -8) scale(.65)"/></g>
+<path fill="#339866" d="M0 137Q210 166 400 100V220H0Z"/>
+<path fill="#cde965" d="M0 121Q182 146 400 191V220H0Z"/>
+<path stroke="#9fce59" stroke-width="10" d="M-8 149q71-3 153-3M-8 176l177-25M43 219l174-60M180 220l66-56M295 225l-26-55"/>
+<ellipse cx="201" cy="180" rx="54" ry="8" fill="#174b34" opacity=".21"/>
+<g class="buddy"><use href="#buddy" transform="translate(201 121) rotate(-7) scale(1.12)"/></g>
+<use href="#spark" x="118" y="83"/><use href="#spark" x="293" y="72"/><use href="#spark" x="111" y="102" transform="translate(48 42) scale(.52)"/>
+<path fill="#17684c" d="M0 222v-77q32 2 37 37 26-29 45 9 30-13 43 31Zm400 0v-92q-24 1-35 38-40-19-46 24-26-10-42 30Z"/>
+<g fill="#ffdc66"><circle cx="48" cy="194" r="4"/><circle cx="58" cy="187" r="3"/><circle cx="345" cy="182" r="4"/><circle cx="367" cy="198" r="3"/></g></svg>
       </div>
-      <h2 class="text-2xl font-bold text-forest-950">DEMS Kebun Durian</h2>
-      <p class="text-gray-500 text-sm mt-1 mb-6">Sistem Manajemen Kebun Terintegrasi (Montong 10 Ha)</p>
-      
-      <div class="space-y-4">
-        <div>
-          <label class="block text-left text-xs font-semibold uppercase tracking-wider text-gray-600 mb-1">PIN / Password Owner</label>
-          <input type="password" id="login-pin" class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-forest-800 focus:outline-none text-center text-lg tracking-widest" placeholder="******" />
+      <form class="login-card" onsubmit="event.preventDefault();handleLogin()">
+        <h1>Selamat datang!</h1>
+        <p>Masuk untuk mengelola kebun durianmu.</p>
+        <label for="login-pin">PIN atau kata sandi</label>
+        <div class="pin-box">
+          <svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="12" rx="4"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
+          <input type="password" id="login-pin" autocomplete="current-password" placeholder="Masukkan PIN atau kata sandi" />
+          <button type="button" id="show-pin" aria-pressed="false" aria-label="Tampilkan kata sandi" onclick="togglePin()"><svg aria-hidden="true" class="ki visible-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12Q12-3 22 12 12 27 2 12Z"/><circle cx="12" cy="12" r="3.3"/></svg><svg aria-hidden="true" class="ki hidden-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="m3 3 18 18M9 5q8-2 13 7l-3 4M5 8l-3 4q5 9 13 7M10 10q-3 5 4 4"/></svg></button>
         </div>
-        <button onclick="handleLogin()" id="btn-login" class="w-full bg-forest-800 hover:bg-forest-900 text-white font-medium py-3 rounded-xl transition shadow flex items-center justify-center gap-2">
-          <span>Masuk ke Sistem</span>
-          <i data-lucide="log-in" class="w-4 h-4"></i>
-        </button>
-        <div id="login-error" class="hidden text-sm text-red-600 bg-red-50 p-2 rounded-lg font-medium"></div>
-      </div>
+        <div id="login-error" class="hidden" role="alert"></div>
+        <button id="btn-login" type="submit"><span id="login-text">Masuk</span><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
+      </form>
     </div>
   </div>
-
-  <!-- ==================== MAIN APPLICATION LAYOUT ==================== -->
-  <div id="app-layout" class="hidden flex-1 flex flex-col md:flex-row">
+  <section id="retry-view" role="alert">
+    <span class="brand-mark"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21q7-4 14 0M12 19v-7"/><path fill="var(--paint)" d="M12 13q-9 1-10-9 9-1 10 9Zm.1-3q0-8 10-8-1 10-10 8Z"/></svg></span><h2>Belum bisa terhubung</h2>
+    <p>Periksa koneksi internet, lalu coba lagi.</p>
+    <button class="btn-main" onclick="kebunSession.restore()">Coba lagi</button>
+    <button class="btn-alt" onclick="handleLogout()">Keluar</button>
+  </section>
+<!-- ==================== MAIN APPLICATION LAYOUT ==================== -->
+  <div id="app-layout" inert class="flex-1 flex flex-col md:flex-row">
     
     <!-- SIDEBAR -->
     <aside class="hidden md:flex md:sticky md:top-0 md:h-screen w-64 shrink-0 bg-forest-950 text-white flex-col border-r border-forest-900">
       <div class="p-6 border-b border-forest-900/60 flex items-center gap-3">
         <div class="p-2 bg-forest-800 rounded-lg">
-          <i data-lucide="sprout" class="w-6 h-6 text-white"></i>
+          <svg aria-hidden="true" class="ki w-6 h-6 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21q7-4 14 0M12 19v-7"/><path fill="var(--paint)" d="M12 13q-9 1-10-9 9-1 10 9Zm.1-3q0-8 10-8-1 10-10 8Z"/></svg>
         </div>
         <div>
-          <h1 class="font-bold text-lg leading-tight">DEMS Owner</h1>
+          <h1 class="font-bold text-lg leading-tight">Kebun Imran</h1>
           <p class="text-xs text-forest-400">10 Ha / 800 Pohon</p>
         </div>
       </div>
 
       <nav class="flex-1 p-4 space-y-1.5 overflow-y-auto">
         <button data-tab="home" onclick="switchTab('home')" class="nav-item w-full flex items-center gap-3 px-3 py-3 rounded-lg text-base font-medium hover:bg-forest-900/80 transition text-forest-100 bg-forest-900">
-          <i data-lucide="home" class="w-5 h-5"></i> Beranda
+          <svg aria-hidden="true" class="ki w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path fill="var(--paint)" d="M3 12 12 4l9 8v7a2 2 0 0 1-2 2h-5v-6h-4v6H5a2 2 0 0 1-2-2z"/><path d="M1.5 13 12 3l10.5 10M16 6V4h3v5"/></svg> Beranda
         </button>
         <button data-tab="workers" onclick="switchTab('workers')" class="nav-item w-full flex items-center gap-3 px-3 py-3 rounded-lg text-base font-medium hover:bg-forest-900/80 transition text-forest-200">
-          <i data-lucide="users" class="w-5 h-5"></i> Pekerja
+          <svg aria-hidden="true" class="ki w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path fill="var(--paint)" d="M2 20a7 6 0 0 1 14 0z"/><circle fill="var(--paint)" cx="9" cy="8" r="4"/><path d="M16 5a3.5 3.5 0 0 1 0 7m2 3q4 1 4 5h-3"/></svg> Pekerja
         </button>
         <button data-tab="inventory" onclick="switchTab('inventory')" class="nav-item w-full flex items-center gap-3 px-3 py-3 rounded-lg text-base font-medium hover:bg-forest-900/80 transition text-forest-200">
-          <i data-lucide="package" class="w-5 h-5"></i> Stok Barang
+          <svg aria-hidden="true" class="ki w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path fill="var(--paint)" d="m3 7 9-5 9 5v10l-9 5-9-5z"/><path d="m3 7 9 5 9-5m-9 5v10M7 5l9 5v4"/></svg> Stok Barang
         </button>
         <button data-tab="money" onclick="switchTab('money')" class="nav-item w-full flex items-center gap-3 px-3 py-3 rounded-lg text-base font-medium hover:bg-forest-900/80 transition text-forest-200">
-          <i data-lucide="wallet" class="w-5 h-5"></i> Uang
+          <svg aria-hidden="true" class="ki w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="m3 7 14-4q2 0 2 2v2"/><rect x="2" y="7" width="19" height="14" rx="4" fill="var(--paint)"/><path d="M21 11h-4a3 3 0 1 0 0 6h4Z"/><circle cx="17" cy="14" r=".4"/></svg> Uang
         </button>
         <button data-tab="more" onclick="switchTab('more')" class="nav-item w-full flex items-center gap-3 px-3 py-3 rounded-lg text-base font-medium hover:bg-forest-900/80 transition text-forest-200">
-          <i data-lucide="layout-grid" class="w-5 h-5"></i> Lainnya
+          <svg aria-hidden="true" class="ki w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><g fill="var(--paint)"><rect x="3" y="3" width="7" height="7" rx="2.5"/><rect x="3" y="14" width="7" height="7" rx="2.5"/><rect x="14" y="14" width="7" height="7" rx="2.5"/></g><path d="m17.5 2 1.4 3.1L22 6.5l-3.1 1.4L17.5 11l-1.4-3.1L13 6.5l3.1-1.4Z" fill="var(--paint)"/></svg> Lainnya
         </button>
       </nav>
 
       <div class="p-4 border-t border-forest-900/60">
         <div class="flex items-center justify-between text-xs text-forest-300">
-          <span>Owner (WITA)</span>
+          <span>Pemilik · WITA</span>
           <button onclick="handleLogout()" class="hover:text-red-400 flex items-center gap-1">
-            <i data-lucide="power" class="w-3.5 h-3.5"></i> Logout
+            <svg aria-hidden="true" class="ki w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v9m-5-6a9 9 0 1 0 10 0"/></svg> Keluar
           </button>
         </div>
       </div>
@@ -260,54 +502,43 @@
     <!-- CONTENT AREA -->
     <main class="flex-1 min-w-0 flex flex-col overflow-x-hidden pb-28 md:pb-0">
       
-      <!-- TOP NAV -->
-      <header class="bg-white/95 backdrop-blur border-b border-gray-200 px-4 py-3 md:px-6 md:py-4 flex items-center justify-between sticky top-0 z-30">
-        <div class="flex items-center gap-2 min-w-0">
-          <span id="page-title" class="font-extrabold text-gray-900 text-xl truncate">Beranda</span>
-        </div>
-        <div class="flex items-center gap-3">
-          <button onclick="loadAppData()" class="p-2 text-gray-600 hover:text-forest-800 hover:bg-gray-100 rounded-lg">
-            <i data-lucide="refresh-cw" class="w-4 h-4"></i>
-          </button>
-        </div>
+      <header class="topbar">
+        <span class="brand-mark"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21q7-4 14 0M12 19v-7"/><path fill="var(--paint)" d="M12 13q-9 1-10-9 9-1 10 9Zm.1-3q0-8 10-8-1 10-10 8Z"/></svg></span><div class="page-heading"><h1 id="page-title">Beranda</h1><p id="today-label"></p></div>
+        <button class="round" onclick="switchTab('ops')" aria-label="Jadwal kegiatan"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="4" fill="var(--paint)"/><path d="M3 10h18M7.5 3v4M16.5 3v4M9 15l2 2 4-4"/></svg></button>
+        <button id="refresh-view" class="round" onclick="loadAppData()" aria-label="Muat ulang data"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 16.6 0M20 15a8.5 8.5 0 0 1-16.6 0"/></svg></button>
       </header>
-
-      <!-- TAB: BERANDA -->
-      <section id="tab-home" class="tab-content active page space-y-5">
-        <div class="bg-forest-950 text-white rounded-3xl p-6">
-          <p class="text-base text-forest-100/80">Uang kas sekarang</p>
-          <h3 id="kpi-cash" class="text-4xl font-extrabold text-amber-300 mt-1 break-words">Rp 0</h3>
+      <div id="waiting" class="page" role="status">
+        <div class="shimmer"></div><p>Memuat data kebun…</p><div class="shimmer"></div>
+      </div>
+      <div id="refresh-error" class="page" role="alert" hidden>Data belum diperbarui. <button onclick="loadAppData()">Coba lagi</button></div>
+      <section id="tab-home" class="tab-content active page">
+        <div id="balance">
+          <div class="balance-top">
+            <span>Saldo kas</span>
+            <button aria-label="Sembunyikan saldo" id="mask-cash" onclick="toggleBalance()" aria-pressed="false"><svg aria-hidden="true" class="ki visible-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12Q12-3 22 12 12 27 2 12Z"/><circle cx="12" cy="12" r="3.3"/></svg><svg aria-hidden="true" class="ki hidden-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="m3 3 18 18M9 5q8-2 13 7l-3 4M5 8l-3 4q5 9 13 7M10 10q-3 5 4 4"/></svg></button>
+          </div>
+          <h2 id="kpi-cash"></h2><span class="dots" aria-label="Saldo disembunyikan">••••••</span>
+          <button class="money-link" onclick="switchTab('money')">Riwayat uang <svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
+          <svg class="small-buddy" viewBox="-80 -78 160 142" aria-hidden="true"><use href="#buddy"/></svg>
         </div>
-
-        <div id="home-buy"></div>
-
+        <div class="stats">
+          <button onclick="switchTab('harvest')"><span><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path fill="var(--paint)" d="M12 8C0 1 1 23 10 21l2-1 2 1C23 23 24 1 12 8Z"/><path d="M12 8q0-6 6-6M12 7Q6 7 6 2q6 0 6 5"/></svg>Total panen</span><strong id="kpi-harvest"></strong></button>
+          <button onclick="switchTab('harvest')"><span><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="m3 7 14-4q2 0 2 2v2"/><rect x="2" y="7" width="19" height="14" rx="4" fill="var(--paint)"/><path d="M21 11h-4a3 3 0 1 0 0 6h4Z"/><circle cx="17" cy="14" r=".4"/></svg>Belum dibayar</span><strong id="kpi-receivable"></strong></button>
+        </div>
+        <h2 class="section-title">Catat hari ini</h2>
+        <div class="quick-grid">
+          <button class="quick absen" onclick="openModal('modal-attendance-bulk')"><span><svg aria-hidden="true" class="sticker" viewBox="0 0 48 48" fill="none" stroke="#183c33" stroke-width="2.45" stroke-linecap="round" stroke-linejoin="round"><rect fill="#fffceb" x="9" y="8" width="29" height="35" rx="6"/><rect fill="#62d9a3" x="17" y="4" width="13" height="8" rx="3"/><circle fill="#ffcc83" cx="22" cy="22" r="5"/><path fill="#9de6c7" d="M14 35a8 6 0 0 1 16 0Z"/><circle cx="36" cy="34" r="9" fill="#51d89a"/><path d="m32 34 3 3 5-6"/></svg></span>Absensi</button>
+          <button class="quick gaji" onclick="openModal('modal-run-payroll')"><span><svg aria-hidden="true" class="sticker" viewBox="0 0 48 48" fill="none" stroke="#183c33" stroke-width="2.45" stroke-linecap="round" stroke-linejoin="round"><path fill="#ffcd62" d="m7 21 23-15 7 13Z"/><rect x="5" y="14" width="36" height="27" rx="7" fill="#b99af5"/><path fill="#fff4cf" d="M42 23h-8a5 5 0 0 0 0 10h8Z"/><path d="M35 28h.4M12 25v2m9-2v2m-8 4q3 3 6 0"/><circle fill="#ffdb62" cx="36" cy="11" r="8"/><path d="M36 8v6"/></svg></span>Bayar gaji</button>
+          <button class="quick beli" onclick="openModal('modal-add-purchase')"><span><svg aria-hidden="true" class="sticker" viewBox="0 0 48 48" fill="none" stroke="#183c33" stroke-width="2.45" stroke-linecap="round" stroke-linejoin="round"><path fill="#ffbe76" d="M11 22 8 12l8-3 4 11m4-1L28 6l8 4-4 12"/><path d="M4 8h5l6 26h22m-24-16h31l-5 12H15Z" fill="#ffdc79"/><circle cx="18" cy="40" r="3" fill="#fff"/><circle cx="35" cy="40" r="3" fill="#fff"/><path d="M21 22v4m7-4v4m7-4v4"/></svg></span>Pembelian</button>
+          <button class="quick panen" onclick="openModal('modal-add-harvest')"><span><svg aria-hidden="true" class="sticker" viewBox="0 0 48 48" fill="none" stroke="#183c33" stroke-width="2.45" stroke-linecap="round" stroke-linejoin="round"><path fill="#a4da58" d="m23 10 5 4 5-2 2 6 6 1-1 6 4 4-5 4-1 6-6-1-5 5-5-3-6 2-3-5-6-2 1-6-4-5 5-3v-6l7 1 2-6Z"/><path fill="#ffeb80" d="M12 28c0-12 24-13 24 0s-24 13-24 0Z"/><path d="M24 13q0-7 4-10M18 27v2m12-2v2m-8 2q2 2 4 0"/><path d="M25 10q6-10 15-4-4 9-15 4Z" fill="#50c68b"/></svg></span>Panen</button>
+          <button class="quick jual" onclick="openModal('modal-add-sale')"><span><svg aria-hidden="true" class="sticker" viewBox="0 0 48 48" fill="none" stroke="#183c33" stroke-width="2.45" stroke-linecap="round" stroke-linejoin="round"><path fill="#84c9ff" d="M9 15h30l4 23q0 5-6 5H11q-6 0-6-5Z"/><path d="M16 19v-8a8 8 0 0 1 16 0v8M16 27v2m14-2v2m-10 2q3 4 6 0"/><path d="m37 4 2.5 5.5L45 12l-5.5 2.5L37 20l-2.5-5.5L29 12l5.5-2.5Z" fill="#ffe278"/></svg></span>Penjualan</button>
+          <button class="quick keluar" onclick="openCash('OUT')"><span><svg aria-hidden="true" class="sticker" viewBox="0 0 48 48" fill="none" stroke="#183c33" stroke-width="2.45" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(-12 24 26)"><rect x="5" y="18" width="38" height="22" rx="4" fill="#fa8f82"/><rect x="5" y="13" width="38" height="22" rx="4" fill="#ffbaa1"/><circle cx="24" cy="24" r="6" fill="#fff0b8"/><path d="M11 23v2m26-2v2"/></g><path fill="#fff4cc" d="M30 18V9h-5l9-7 9 7h-5v9Z"/></svg></span>Uang keluar</button>
+        </div>
+        <h2 class="section-title">Kabar kebun</h2>
         <div id="home-alerts"></div>
-
-        <div>
-          <h4 class="text-lg font-bold text-gray-900 mb-3">Catat hari ini</h4>
-          <div class="grid grid-cols-2 gap-3">
-            <button class="bigbtn" onclick="openModal('modal-attendance-bulk')"><span class="ic"><i data-lucide="user-check" class="w-6 h-6"></i></span>Absen pekerja</button>
-            <button class="bigbtn" onclick="openModal('modal-run-payroll')"><span class="ic"><i data-lucide="wallet" class="w-6 h-6"></i></span>Bayar gaji</button>
-            <button class="bigbtn" onclick="openModal('modal-add-purchase')"><span class="ic"><i data-lucide="shopping-cart" class="w-6 h-6"></i></span>Catat pembelian</button>
-            <button class="bigbtn" onclick="openModal('modal-add-harvest')"><span class="ic"><i data-lucide="trees" class="w-6 h-6"></i></span>Catat panen</button>
-            <button class="bigbtn" onclick="openModal('modal-add-sale')"><span class="ic"><i data-lucide="shopping-bag" class="w-6 h-6"></i></span>Catat penjualan</button>
-            <button class="bigbtn red" onclick="openCash('OUT')"><span class="ic"><i data-lucide="banknote" class="w-6 h-6"></i></span>Uang keluar</button>
-          </div>
-        </div>
-
-        <div class="grid grid-cols-2 gap-3">
-          <div class="bg-white rounded-2xl border border-gray-200 p-4">
-            <p class="text-sm text-gray-500">Total panen</p>
-            <p id="kpi-harvest" class="text-xl font-extrabold text-forest-800 mt-1">0 kg</p>
-          </div>
-          <div class="bg-white rounded-2xl border border-gray-200 p-4">
-            <p class="text-sm text-gray-500">Belum dibayar pembeli</p>
-            <p id="kpi-receivable" class="text-xl font-extrabold text-amber-600 mt-1 whitespace-nowrap">Rp 0</p>
-          </div>
-        </div>
+        <div id="home-buy"></div>
       </section>
-
-      <!-- TAB: PEKERJA -->
+<!-- TAB: PEKERJA -->
       <section id="tab-workers" class="tab-content page space-y-5">
         <div class="grid grid-cols-2 gap-3">
           <button class="btn-main" onclick="openModal('modal-attendance-bulk')">Absen hari ini</button>
@@ -323,7 +554,8 @@
         </details>
         <div class="card-list">
           <h4 class="text-lg font-bold text-gray-900 mb-1">Daftar pekerja</h4>
-          <div id="workers-list"></div>
+          <label class="search-box"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input type="search" class="list-filter" aria-label="Cari nama atau kategori pekerja" placeholder="Cari nama atau kategori pekerja" aria-controls="workers-list" oninput="filterList(this)"></label>
+          <div id="workers-list"></div><p id="workers-list-empty" hidden role="status">Tidak ada hasil yang cocok.</p>
         </div>
       </section>
 
@@ -358,9 +590,9 @@
 
       <!-- TAB: LAINNYA -->
       <section id="tab-more" class="tab-content page space-y-3">
-        <button class="linkrow" onclick="switchTab('harvest')"><i data-lucide="apple" class="w-6 h-6 text-forest-800"></i><span class="flex-1 text-left"><b>Panen &amp; Penjualan</b><br><span class="text-sm text-gray-500">Riwayat panen, penjualan, dan yang belum dibayar</span></span><span class="text-gray-400 text-xl">›</span></button>
-        <button class="linkrow" onclick="switchTab('ops')"><i data-lucide="calendar" class="w-6 h-6 text-forest-800"></i><span class="flex-1 text-left"><b>Jadwal kegiatan kebun</b><br><span class="text-sm text-gray-500">Pemupukan, penyemprotan, pemangkasan</span></span><span class="text-gray-400 text-xl">›</span></button>
-        <button class="linkrow" onclick="handleLogout()"><i data-lucide="power" class="w-6 h-6 text-gray-500"></i><span class="flex-1 text-left"><b>Keluar</b></span></button>
+        <button class="linkrow" onclick="switchTab('harvest')"><svg aria-hidden="true" class="ki w-6 h-6 text-forest-800" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path fill="var(--paint)" d="M12 8C0 1 1 23 10 21l2-1 2 1C23 23 24 1 12 8Z"/><path d="M12 8q0-6 6-6M12 7Q6 7 6 2q6 0 6 5"/></svg><span class="flex-1 text-left"><b>Panen &amp; Penjualan</b><br><span class="text-sm text-gray-500">Riwayat panen, penjualan, dan yang belum dibayar</span></span><span class="text-gray-400 text-xl">›</span></button>
+        <button class="linkrow" onclick="switchTab('ops')"><svg aria-hidden="true" class="ki w-6 h-6 text-forest-800" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="4" fill="var(--paint)"/><path d="M3 10h18M7.5 3v4M16.5 3v4M9 15l2 2 4-4"/></svg><span class="flex-1 text-left"><b>Jadwal kegiatan kebun</b><br><span class="text-sm text-gray-500">Pemupukan, penyemprotan, pemangkasan</span></span><span class="text-gray-400 text-xl">›</span></button>
+        <button class="linkrow" onclick="handleLogout()"><svg aria-hidden="true" class="ki w-6 h-6 text-gray-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v9m-5-6a9 9 0 1 0 10 0"/></svg><span class="flex-1 text-left"><b>Keluar</b></span></button>
       </section>
 
       <!-- SUBHALAMAN: STOK -->
@@ -378,7 +610,8 @@
         </details>
         <div class="card-list">
           <h4 class="text-lg font-bold text-gray-900 mb-1">Stok barang</h4>
-          <div id="inventory-list"></div>
+          <label class="search-box"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input type="search" class="list-filter" aria-label="Cari barang atau kategori" placeholder="Cari barang atau kategori" aria-controls="inventory-list" oninput="filterList(this)"></label>
+          <div id="inventory-list"></div><p id="inventory-list-empty" hidden role="status">Tidak ada hasil yang cocok.</p>
         </div>
       </section>
 
@@ -396,11 +629,11 @@
 
     <!-- BOTTOM NAV (HP) -->
     <nav id="mnav" class="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-gray-200 grid" aria-label="Navigasi utama">
-      <button class="tab on" data-p="home" onclick="switchTab('home')"><span class="ti"><i data-lucide="home"></i></span>Beranda</button>
-      <button class="tab" data-p="workers" onclick="switchTab('workers')"><span class="ti"><i data-lucide="users"></i></span>Pekerja</button>
-      <button class="tab" data-p="inventory" onclick="switchTab('inventory')"><span class="ti"><i data-lucide="package"></i></span>Stok</button>
-      <button class="tab" data-p="money" onclick="switchTab('money')"><span class="ti"><i data-lucide="wallet"></i></span>Uang</button>
-      <button class="tab" data-p="more" onclick="switchTab('more')"><span class="ti"><i data-lucide="layout-grid"></i></span>Lainnya</button>
+      <button class="tab on" data-p="home" onclick="switchTab('home')"><span class="ti"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path fill="var(--paint)" d="M3 12 12 4l9 8v7a2 2 0 0 1-2 2h-5v-6h-4v6H5a2 2 0 0 1-2-2z"/><path d="M1.5 13 12 3l10.5 10M16 6V4h3v5"/></svg></span>Beranda</button>
+      <button class="tab" data-p="workers" onclick="switchTab('workers')"><span class="ti"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path fill="var(--paint)" d="M2 20a7 6 0 0 1 14 0z"/><circle fill="var(--paint)" cx="9" cy="8" r="4"/><path d="M16 5a3.5 3.5 0 0 1 0 7m2 3q4 1 4 5h-3"/></svg></span>Pekerja</button>
+      <button class="tab" data-p="inventory" onclick="switchTab('inventory')"><span class="ti"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path fill="var(--paint)" d="m3 7 9-5 9 5v10l-9 5-9-5z"/><path d="m3 7 9 5 9-5m-9 5v10M7 5l9 5v4"/></svg></span>Stok</button>
+      <button class="tab" data-p="money" onclick="switchTab('money')"><span class="ti"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="m3 7 14-4q2 0 2 2v2"/><rect x="2" y="7" width="19" height="14" rx="4" fill="var(--paint)"/><path d="M21 11h-4a3 3 0 1 0 0 6h4Z"/><circle cx="17" cy="14" r=".4"/></svg></span>Uang</button>
+      <button class="tab" data-p="more" onclick="switchTab('more')"><span class="ti"><svg aria-hidden="true" class="ki " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><g fill="var(--paint)"><rect x="3" y="3" width="7" height="7" rx="2.5"/><rect x="3" y="14" width="7" height="7" rx="2.5"/><rect x="14" y="14" width="7" height="7" rx="2.5"/></g><path d="m17.5 2 1.4 3.1L22 6.5l-3.1 1.4L17.5 11l-1.4-3.1L13 6.5l3.1-1.4Z" fill="var(--paint)"/></svg></span>Lainnya</button>
     </nav>
   </div>
 
@@ -749,9 +982,8 @@
     let CASH_CHART = null;
 
     window.addEventListener('DOMContentLoaded', () => {
-      lucide.createIcons();
       // Set default input date hari ini
-      const today = new Date().toISOString().split('T')[0];
+      const today = todayStr();
       const dateInputs = document.querySelectorAll('input[type="date"]');
       dateInputs.forEach(i => i.value = today);
     });
@@ -761,44 +993,79 @@
     }
 
     function handleLogin() {
-      const pin = document.getElementById('login-pin').value;
-      const btn = document.getElementById('btn-login');
-      const err = document.getElementById('login-error');
-      
-      btn.disabled = true;
-      btn.innerText = 'Memverifikasi...';
-      err.classList.add('hidden');
-
-      google.script.run
-        .withSuccessHandler(res => {
-          btn.disabled = false;
-          btn.innerText = 'Masuk ke Sistem';
-          if (res.success) {
-            document.getElementById('login-modal').classList.add('hidden');
-            document.getElementById('app-layout').classList.remove('hidden');
-            loadAppData();
-          } else {
-            err.innerText = res.message;
-            err.classList.remove('hidden');
-          }
-        })
-        .withFailureHandler(e => {
-          btn.disabled = false;
-          btn.innerText = 'Masuk ke Sistem';
-          err.innerText = e.message;
+      const btn = $('btn-login'), err = $('login-error'), input = $('login-pin');
+      if (btn.disabled) return;
+      const finish = message => {
+        btn.disabled = false;
+        $('login-text').textContent = 'Masuk';
+        if (message) {
+          err.textContent = message;
           err.classList.remove('hidden');
-        })
-        .loginOwner(pin);
+        }
+      };
+      if (!input.value) { finish('Masukkan PIN atau kata sandi.'); input.focus(); return; }
+      btn.disabled = true;
+      $('login-text').textContent = 'Memeriksa…';
+      err.classList.add('hidden');
+      google.script.run.withSuccessHandler(res => {
+        if (!res || !res.success) return finish(res?.message || 'Coba periksa kembali PIN kamu.');
+        finish();
+        input.value = '';
+        input.type = 'password';
+        $('show-pin').setAttribute('aria-pressed','false');
+        kebunSession.state('checking');
+        switchTab('home');
+        loadAppData();
+      }).withFailureHandler(e => finish(e.message || 'Belum bisa terhubung.')).loginOwner(input.value);
     }
 
-    function handleLogout() {
-      location.reload();
+    function handleLogout() { kebunSession.signOut(); }
+    function togglePin() {
+      const visible = $('login-pin').type === 'password';
+      $('login-pin').type = visible ? 'text' : 'password';
+      $('show-pin').setAttribute('aria-pressed', String(visible));
+    }
+    function toggleBalance() {
+      const masked = $('balance').classList.toggle('masked');
+      $('mask-cash').setAttribute('aria-pressed', String(masked));
+      $('mask-cash').setAttribute('aria-label', masked ? 'Tampilkan saldo' : 'Sembunyikan saldo');
     }
 
-    const TITLES = {home:'Beranda', workers:'Pekerja', harvest:'Panen & Penjualan', money:'Uang', more:'Lainnya', inventory:'Stok Barang', ops:'Jadwal Kegiatan'};
+    function filterList(search) {
+      const list = $(search.getAttribute('aria-controls'));
+      const term = search.value.trim().toLocaleLowerCase('id');
+      const rows = list.querySelectorAll('.lrow');
+      let count = 0;
+      rows.forEach(row => {
+        row.hidden = !(row.querySelector('.min-w-0') || row).textContent.toLocaleLowerCase('id').includes(term);
+        if (!row.hidden) count++;
+      });
+      $(list.id + '-empty').hidden = !rows.length || count > 0;
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      $('today-label').textContent = new Intl.DateTimeFormat('id-ID', {
+        timeZone: 'Asia/Makassar', weekday: 'long', day: 'numeric', month: 'long'
+      }).format(new Date());
+      document.querySelectorAll('.sheet').forEach(sheet => {
+        const title = sheet.querySelector('h3');
+        if (!title) return;
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.setAttribute('aria-label','Tutup formulir');
+        close.className = 'dismiss-sheet';
+        close.textContent = '×';
+        close.onclick = () => closeModal(sheet.closest('[id^=modal-]').id);
+        title.after(close);
+      });
+    });
+const TITLES = {home:'Beranda', workers:'Pekerja', harvest:'Panen & Penjualan', money:'Uang', more:'Lainnya', inventory:'Stok Barang', ops:'Jadwal Kegiatan'};
     const navOf = t => (t === 'harvest' || t === 'ops') ? 'more' : t;
 
     function switchTab(tabName) {
+      if (!Object.prototype.hasOwnProperty.call(TITLES, tabName)) tabName = 'home';
+      kebunSession.remember(tabName);
+      $('app-layout').setAttribute('data-shell',tabName);
       document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
       const target = document.getElementById('tab-' + tabName);
       if (target) target.classList.add('active');
@@ -810,10 +1077,13 @@
         el.classList.toggle('text-forest-100', on);
         el.classList.toggle('text-forest-200', !on);
       });
-      document.querySelectorAll('#mnav .tab').forEach(b => b.classList.toggle('on', b.dataset.p === nav));
+      document.querySelectorAll('#mnav .tab').forEach(b => {
+        b.classList.toggle('on',b.dataset.p === nav);
+        if (b.dataset.p === nav) b.setAttribute('aria-current','page');
+        else b.removeAttribute('aria-current');
+      });
       document.getElementById('page-title').innerText = TITLES[tabName] || '';
       window.scrollTo(0, 0);
-      lucide.createIcons();
     }
 
     function openModal(id) {
@@ -822,7 +1092,13 @@
       if (PREP[id]) PREP[id]();
       m.classList.remove('hidden');
       document.body.style.overflow = 'hidden';
-      lucide.createIcons();
+      const sheet = m.querySelector('.sheet');
+      if (sheet) {
+        sheet.scrollTop = 0;
+        sheet.setAttribute('role', 'dialog');
+        sheet.setAttribute('aria-modal','true');
+        sheet.setAttribute('aria-label',sheet.querySelector('h3')?.textContent || 'Formulir');
+      }
     }
 
     function closeModal(id) {
@@ -849,39 +1125,43 @@
     /* -------------------------------------------------------------
        FETCH & RENDER DASHBOARD
        ------------------------------------------------------------- */
-    function loadStockOnly() {
-      google.script.run
-        .withSuccessHandler(inv => renderStockList(inv || []))
-        .getInventoryList();
-    }
-
+    let latestLoad = 0;
     function loadAppData() {
-      loadStockOnly();
-      google.script.run
-        .withSuccessHandler(data => {
-          GLOBAL_DATA = data;
-          renderDashboard(data);
-          populateSelects(data);
-          lucide.createIcons();
-        })
-        .withFailureHandler(err => {
-          alert('Gagal memuat data: ' + err.message);
-        })
-        .getDashboardData();
+      const request = ++latestLoad;
+      const refresh = $('refresh-view');
+      const isCurrent = () => request === latestLoad && document.documentElement.dataset.phase !== 'login';
+      refresh.disabled = true;
+      refresh.setAttribute('aria-busy','true');
+      $('refresh-error').hidden = true;
+      function stop() {
+        refresh.disabled = false;
+        refresh.setAttribute('aria-busy','false');
+      }
+      function failed() {
+        if (!isCurrent()) return;
+        stop();
+        if (GLOBAL_DATA) $('refresh-error').hidden = false;
+        else kebunSession.state('retry');
+      }
+      google.script.run.withSuccessHandler(data => {
+        if (!isCurrent()) return;
+        if (!data || !data.kpi) { failed(); return; }
+        renderDashboard(data);
+        populateSelects(data);
+        GLOBAL_DATA = data;
+        document.querySelectorAll('.list-filter').forEach(filterList);
+        kebunSession.state('ready');
+        $('app-layout').inert = false;
+        stop();
+      }).withFailureHandler(failed).getDashboardData();
     }
 
     function populateSelects(data) {
-      // Blok options
-      const blockOpts = data.blocks.map(b => `<option value="${b.id}">${b.name}</option>`).join('');
-      document.getElementById('act-block').innerHTML = blockOpts;
-
-      // Items options
-      const itemOpts = data.inventory.map(i => `<option value="${i.id}">${i.name} (Stok: ${i.current_stock} ${i.base_unit})</option>`).join('');
-      document.getElementById('comp-item-id').innerHTML = itemOpts;
-
+      $('act-block').replaceChildren(...(data.blocks || []).map(b => new Option(b.name, b.id)));
+      $('comp-item-id').replaceChildren(...(data.inventory || []).map(i =>
+        new Option(i.name + ' (Stok: ' + i.current_stock + ' ' + i.base_unit + ')', i.id)));
     }
-
-    /* -------------------------------------------------------------
+/* -------------------------------------------------------------
        SUBMIT ACTIONS
        ------------------------------------------------------------- */
     function submitSaveActivity() {
@@ -1193,8 +1473,8 @@
 
       const low = data.lowStockItems || [];
       $('home-buy').innerHTML = low.length
-        ? `<div class="bg-amber-50 border border-amber-200 rounded-2xl p-4"><h4 class="text-lg font-bold text-amber-900">Stok habis</h4>${low.map(i => `<div class="lrow"><span class="font-semibold text-gray-900">${esc(i.name)}</span><span class="font-bold text-red-600 shrink-0">sisa ${esc(i.current_stock)} ${esc(i.base_unit)}</span></div>`).join('')}<button class="btn-main w-full mt-3" onclick="openModal('modal-add-purchase')">Catat pembelian</button></div>`
-        : ((data.inventory || []).length ? '<div class="bg-forest-50 text-forest-800 rounded-2xl p-4 font-medium">Stok semua barang masih cukup.</div>' : '');
+        ? `<div class="bg-amber-50 border border-amber-200 rounded-2xl p-4"><h4 class="text-lg font-bold text-amber-900">Stok perlu dicek</h4>${low.map(i => `<div class="lrow"><span class="font-semibold text-gray-900">${esc(i.name)}</span><span class="font-bold text-red-600 shrink-0">sisa ${esc(i.current_stock)} ${esc(i.base_unit)}</span></div>`).join('')}<button class="btn-main w-full mt-3" onclick="openModal('modal-add-purchase')">Catat pembelian</button></div>`
+        : ((data.inventory || []).length ? '<div class="bg-forest-50 text-forest-800 rounded-2xl p-4 font-medium">Stok barang cukup.</div>' : '');
 
       const late = (data.activities || []).filter(a => a.status !== 'Selesai' && a.planned_due_date && String(a.planned_due_date).slice(0, 10) < today).length;
       const alerts = [];
@@ -1202,7 +1482,7 @@
       if (late) alerts.push(['yel', late + ' kegiatan kebun lewat tanggal', 'ops']);
       $('home-alerts').innerHTML = alerts.length
         ? `<div class="bg-white rounded-2xl border border-gray-200 px-4 py-2"><h4 class="text-lg font-bold text-gray-900 pt-2">Perlu diperhatikan</h4>${alerts.map(a => `<button class="alertrow" onclick="switchTab('${a[2]}')"><span class="dot ${a[0]}"></span><span class="flex-1 text-left">${esc(a[1])}</span><span class="text-gray-400 text-xl">›</span></button>`).join('')}</div>`
-        : `<div class="bg-forest-50 text-forest-800 rounded-2xl p-4 font-medium">Semuanya aman. Tidak ada yang perlu diurus.</div>`;
+        : `<div class="bg-forest-50 text-forest-800 rounded-2xl p-4 font-medium">Tidak ada tagihan atau kegiatan terlambat.</div>`;
 
       // Pekerja
       const emps = (data.employees || []).filter(e => e.status === 'Aktif');
